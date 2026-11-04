@@ -4,3 +4,4 @@ __pycache__/
 bot.log
 kisi_sesleri.json
 engelliler.json
+sunucu_ayarlari.json

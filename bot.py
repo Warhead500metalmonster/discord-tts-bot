@@ -3,25 +3,12 @@ import json
 import os
 import queue
 import re
-import socket
 import ssl
-import sys
 import time
 import urllib.request
 import uuid
 from pathlib import Path
 from xml.sax.saxutils import escape
-
-KLASOR = Path(__file__).parent
-if sys.stdout is None:  # pythonw ile penceresiz çalışıyorsa çıktıyı dosyaya yaz
-    sys.stdout = sys.stderr = open(KLASOR / "bot.log", "a", encoding="utf-8", buffering=1)
-
-# Aynı anda iki bot çalışıp her mesajı iki kez okumasın
-_kilit = socket.socket()
-try:
-    _kilit.bind(("127.0.0.1", 47291))
-except OSError:
-    raise SystemExit("Bot zaten çalışıyor.")
 
 import aiohttp
 import certifi
@@ -31,6 +18,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 from edge_tts.communicate import DRM, SEC_MS_GEC_VERSION, WSS_HEADERS, WSS_URL, date_to_string
 
+KLASOR = Path(__file__).parent
 load_dotenv(KLASOR / ".env")
 TOKEN = os.getenv("DISCORD_TOKEN")
 ELEVEN_KEY = os.getenv("ELEVENLABS_API_KEY")
@@ -39,6 +27,7 @@ ELEVEN_MODLAR = {
     "Duygulu (v3)": "eleven_v3",  # sitedeki gibi duygulu, ilk ses ~0.8 sn, 2 kat kredi
     "Hızlı (Flash)": "eleven_flash_v2_5",  # düz ama ilk ses ~0.2 sn
 }
+VARSAYILAN_MOD = next(iter(ELEVEN_MODLAR))
 # /voice komutunda çıkan ElevenLabs sesleri: ad -> voice_id. Türkçe ses eklemek için buraya satır ekle.
 ELEVEN_SESLER = {
     "Sarah (kadın)": "EXAVITQu4vr4xnSDxMaL",
@@ -49,29 +38,61 @@ ELEVEN_SESLER = {
     "Ciddi": "GHsmpPAsGBbipEab9fS1",
 }
 EMEL = "Emel (Microsoft, bedava)"
+SES_SECENEKLERI = [*ELEVEN_SESLER, EMEL]
 VARSAYILAN_SES = next(iter(ELEVEN_SESLER)) if ELEVEN_KEY else EMEL
-SES = "tr-TR-EmelNeural"
+EDGE_SESI = "tr-TR-EmelNeural"
 GOOGLE_URL = "https://translate.google.com/translate_tts"
 MAX_UZUNLUK = 1000  # bir mesajdan okunacak en fazla karakter (uzun mesajlar ElevenLabs kredisini hızlı bitirir)
 GOOGLE_UZUNLUK = 200  # Google (son yedek) tek seferde en fazla 200 karakter okuyor
 ELEVEN_AYNI_ANDA = 3  # ElevenLabs aynı anda istek sınırı: ücretsiz 2, Starter 3
 ELEVEN_UZUNLUK = 300  # bundan uzun mesajlar kredi harcamasın diye Emel'le okunur
+ELEVEN_YOKLAMA = 20  # sn: ElevenLabs bağlantısı soğumasın diye bu aralıkla ücretsiz bir istek atılır
+YEDEK_OMRU = 20  # Microsoft boşta bekleyen bağlantıyı 25-60 sn arasında kapatıyor
 EMOJI = re.compile(
     "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF\U00002B00-\U00002BFF"
     "\U0000FE0F\U0000200D\U000020E3\U00003030\U0000303D\U00003297\U00003299]+"
 )
-YEDEK_OMRU = 20  # Microsoft boşta bekleyen bağlantıyı 25-60 sn arasında kapatıyor
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 KARSILAMA = "Selam, ben kişisel asistanınız. Bugün size nasıl yardımcı olabilirim?"
 # Admin: /block ve /unblock ile kimin botu kullanamayacağını seçer. Varsayılan olarak herkes kullanabilir.
 ADMIN_ID = 537530866314903552
-# Bu kişiler ne yazarsa yazsın mesajları yerine bu cümle okunur (kullanıcı id -> cümle). Kaldırmak için satırı sil.
-SABIT_CUMLELER = {}
 EDGE_AYAR = (
     "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n"
     '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false",'
     '"wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
 )
+
+
+def dosyadan_oku(ad: str, varsayilan):
+    try:
+        return json.loads((KLASOR / ad).read_text("utf-8"))
+    except (OSError, ValueError):
+        return varsayilan
+
+
+def dosyaya_yaz(ad: str, veri):
+    try:
+        (KLASOR / ad).write_text(json.dumps(veri, ensure_ascii=False), "utf-8")
+    except OSError as e:
+        print(f"{ad} kaydedilemedi: {e!r}")
+
+
+# Bot yeniden başlasa da kalsın diye dosyada tutulan seçimler (GitHub'a gitmezler)
+_sunucu = dosyadan_oku("sunucu_ayarlari.json", {})
+ses_secimi: dict[int, str] = {int(k): v for k, v in _sunucu.get("ses", {}).items()}  # sunucu -> /voice
+mod_secimi: dict[int, str] = {int(k): v for k, v in _sunucu.get("mod", {}).items()}  # sunucu -> /mode
+kisi_sesleri: dict[int, str] = {int(k): v for k, v in dosyadan_oku("kisi_sesleri.json", {}).items()}  # kişi -> /myvoice
+engelliler: set[int] = set(dosyadan_oku("engelliler.json", []))  # /block ile engellenenler
+
+okuma_kanali: dict[int, int] = {}  # sunucu id -> okunacak yazı kanalı id
+kuyruklar: dict[int, asyncio.Queue] = {}  # sunucu başına sırayla okumak için
+eleven_kapali_kadar = 0.0  # kredi biterse ElevenLabs bir süre denenmesin
+eleven_sira = asyncio.Semaphore(ELEVEN_AYNI_ANDA)
+http: aiohttp.ClientSession
+
+
+def sunucu_ayarlarini_kaydet():
+    dosyaya_yaz("sunucu_ayarlari.json", {"ses": ses_secimi, "mod": mod_secimi})
 
 
 def mesaj_izni_acik_mi() -> bool:
@@ -80,7 +101,11 @@ def mesaj_izni_acik_mi() -> bool:
         "https://discord.com/api/v10/applications/@me",
         headers={"Authorization": f"Bot {TOKEN}", "User-Agent": "DiscordBot (tts-bot, 1)"},
     )
-    flags = json.load(urllib.request.urlopen(req))["flags"]
+    try:
+        flags = json.load(urllib.request.urlopen(req, timeout=10))["flags"]
+    except Exception as e:
+        print(f"Message Content Intent kontrol edilemedi, açık varsayılıyor: {e!r}")
+        return True
     return bool(flags & (1 << 18 | 1 << 19))
 
 
@@ -100,24 +125,6 @@ class KomutAgaci(app_commands.CommandTree):
 
 
 tree = KomutAgaci(client)
-http: aiohttp.ClientSession
-
-okuma_kanali: dict[int, int] = {}  # sunucu id -> okunacak yazı kanalı id
-kuyruklar: dict[int, asyncio.Queue] = {}  # sunucu başına sırayla okumak için
-ses_secimi: dict[int, str] = {}  # sunucu id -> /voice ile seçilen ses adı
-mod_secimi: dict[int, str] = {}  # sunucu id -> /mode ile seçilen ElevenLabs modeli
-KISI_SESLERI_DOSYASI = KLASOR / "kisi_sesleri.json"
-try:  # kullanıcı id -> /myvoice ile seçtiği ses; bot yeniden başlasa da kalsın diye dosyada
-    kisi_sesleri: dict[int, str] = {int(k): v for k, v in json.loads(KISI_SESLERI_DOSYASI.read_text("utf-8")).items()}
-except (OSError, ValueError):
-    kisi_sesleri = {}
-ENGELLILER_DOSYASI = KLASOR / "engelliler.json"
-try:  # admin'in /block ile engellediği kullanıcı id'leri; komut çalıştıramaz, mesajları okunmaz
-    engelliler: set[int] = set(json.loads(ENGELLILER_DOSYASI.read_text("utf-8")))
-except (OSError, ValueError):
-    engelliler = set()
-eleven_kapali_kadar = 0.0  # kredi biterse ElevenLabs bir süre denenmesin
-eleven_sira = asyncio.Semaphore(ELEVEN_AYNI_ANDA)
 
 
 def temizle(metin: str) -> str:
@@ -159,8 +166,7 @@ class EdgeYedek:
         self.acilis = 0.0
 
     def tazele(self):
-        if self.gorev:
-            asyncio.create_task(kapat(self.gorev))
+        self.birak()
         self.gorev = asyncio.create_task(edge_baglan())
         self.acilis = time.monotonic()
 
@@ -183,18 +189,19 @@ class EdgeYedek:
 yedek = EdgeYedek()
 
 
-async def yedegi_sicak_tut():
-    tur = 0
+async def baglantilari_sicak_tut():
+    son_yoklama = 0.0
     while True:
         await asyncio.sleep(2)
-        tur += 1
         if not client.voice_clients:
             yedek.birak()
             continue
+        # Emel hem yedek hem uzun mesajlar için kullanılıyor; kredi bitince her şey ona düşüyor, hep hazır olsun
         if yedek.bayat():
             yedek.tazele()
-        if ELEVEN_KEY and tur % 5 == 0:
-            # ElevenLabs'a bağlantıyı açık tut; yoksa ilk mesajda bağlanmak ~1 sn ekliyor (ücretsiz istek)
+        if ELEVEN_KEY and time.monotonic() - son_yoklama > ELEVEN_YOKLAMA:
+            # Bağlantı açık kalsın; yoksa ilk mesajda bağlanmak ~1 sn ekliyor (kredi harcamaz)
+            son_yoklama = time.monotonic()
             try:
                 async with http.head("https://api.elevenlabs.io/"):
                     pass
@@ -206,7 +213,7 @@ class ParcaKaynagi(miniaudio.StreamableSource):
     # Ağdan parça parça gelen mp3. Discord'un ses thread'i okurken veri gelmediyse gelene kadar bekler.
     def __init__(self):
         self.kuyruk: queue.Queue[bytes | None] = queue.Queue()
-        self.tampon = b""
+        self.tampon = bytearray()
         self.bitti = False
         self.geldi = False
         self.ilk_parca = asyncio.Event()
@@ -224,7 +231,8 @@ class ParcaKaynagi(miniaudio.StreamableSource):
                 self.bitti = True
             else:
                 self.tampon += parca
-        cikti, self.tampon = self.tampon[:n], self.tampon[n:]
+        cikti = bytes(self.tampon[:n])
+        del self.tampon[:n]
         return cikti
 
 
@@ -235,7 +243,7 @@ class AkisSesi(discord.AudioSource):
     def __init__(self, kaynak: ParcaKaynagi):
         self.kaynak = kaynak
         self.akis = None
-        self.tampon = b""
+        self.tampon = bytearray()
 
     def read(self) -> bytes:
         if self.akis is None:
@@ -256,7 +264,8 @@ class AkisSesi(discord.AudioSource):
                 self.tampon = self.tampon.ljust(self.CERCEVE, b"\0")
                 break
             self.tampon += parca.tobytes()
-        cerceve, self.tampon = self.tampon[: self.CERCEVE], self.tampon[self.CERCEVE :]
+        cerceve = bytes(self.tampon[: self.CERCEVE])
+        del self.tampon[: self.CERCEVE]
         return cerceve
 
 
@@ -264,7 +273,7 @@ async def edge_akit(metin: str, kaynak: ParcaKaynagi):
     ws = await yedek.al()
     try:
         ssml = (
-            f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='tr-TR'><voice name='{SES}'>"
+            f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='tr-TR'><voice name='{EDGE_SESI}'>"
             f"<prosody pitch='+0Hz' rate='+0%' volume='+0%'>{escape(metin)}</prosody></voice></speak>"
         )
         await ws.send_str(f"X-Timestamp:{date_to_string()}\r\n{EDGE_AYAR}")
@@ -311,12 +320,12 @@ async def google_akit(metin: str, kaynak: ParcaKaynagi):
 async def ses_uret(metin: str, ses: str, model: str, kaynak: ParcaKaynagi):
     # Seçilen ses olmazsa sıradakine geç: ElevenLabs -> Emel (Microsoft) -> Google
     denemeler = []
-    kisa = len(metin) <= ELEVEN_UZUNLUK
-    if ses in ELEVEN_SESLER and ELEVEN_KEY and kisa and time.monotonic() > eleven_kapali_kadar:
+    if ses in ELEVEN_SESLER and ELEVEN_KEY and len(metin) <= ELEVEN_UZUNLUK and time.monotonic() > eleven_kapali_kadar:
         denemeler.append(("ElevenLabs", eleven_akit(metin, ELEVEN_SESLER[ses], model, kaynak)))
     denemeler += [("Edge", edge_akit(metin, kaynak)), ("Google", google_akit(metin, kaynak))]
     try:
-        for i, (ad, deneme) in enumerate(denemeler):
+        while denemeler:
+            ad, deneme = denemeler.pop(0)
             try:
                 # İlk ses 10 sn içinde gelmezse sıradakine geç; geldiyse uzun metnin bitmesini bekle
                 gorev = asyncio.ensure_future(deneme)
@@ -327,17 +336,17 @@ async def ses_uret(metin: str, ses: str, model: str, kaynak: ParcaKaynagi):
                     gorev.cancel()
                     raise TimeoutError("10 sn içinde ses gelmedi")
                 await asyncio.wait_for(gorev, 120)
-                if kaynak.geldi:
-                    break
-                raise RuntimeError("ses gelmedi")
+                if not kaynak.geldi:
+                    raise RuntimeError("ses gelmedi")
+                break
             except Exception as e:
                 if kaynak.geldi:
                     print(f"{ad} yarıda kesildi: {e!r}")
                     break
                 print(f"{ad} olmadı, sıradakine geçiliyor: {e!r}")
-        for _, kalan in denemeler[i + 1 :]:
-            kalan.close()  # başlatılmayan denemeler "never awaited" uyarısı vermesin
     finally:
+        for _, kalan in denemeler:
+            kalan.close()  # başlatılmayan denemeler "never awaited" uyarısı vermesin
         kaynak.ekle(None)
 
 
@@ -345,13 +354,12 @@ def seslendir(guild: discord.Guild, metin: str, kisi_id: int | None = None):
     metin = temizle(metin)
     if not metin:
         return
+    # Önce kişinin kendi sesi, yoksa sunucunun /voice ile seçtiği ses, o da yoksa varsayılan
+    # (listeden kaldırılmış bir ses kayıtlı kalmışsa atlanır)
+    ses = next((s for s in (kisi_sesleri.get(kisi_id), ses_secimi.get(guild.id)) if s in SES_SECENEKLERI), VARSAYILAN_SES)
+    model = ELEVEN_MODLAR.get(mod_secimi.get(guild.id), ELEVEN_MODLAR[VARSAYILAN_MOD])
     # Ses hemen üretilmeye başlar (önceki mesaj çalarken bile), çalma sırası korunur
     kaynak = ParcaKaynagi()
-    # Önce kişinin kendi sesi, yoksa sunucunun /voice ile seçtiği ses
-    ses = kisi_sesleri.get(kisi_id) or ses_secimi.get(guild.id, VARSAYILAN_SES)
-    if ses not in ELEVEN_SESLER and ses != EMEL:  # listeden kaldırılmış bir ses kaydı kalmışsa
-        ses = ses_secimi.get(guild.id, VARSAYILAN_SES)
-    model = ELEVEN_MODLAR[mod_secimi.get(guild.id, next(iter(ELEVEN_MODLAR)))]
     asyncio.create_task(ses_uret(metin, ses, model, kaynak))
     if guild.id not in kuyruklar:
         kuyruklar[guild.id] = asyncio.Queue()
@@ -370,14 +378,26 @@ async def oynatici(guild: discord.Guild, kuyruk: asyncio.Queue):
             vc.play(AkisSesi(kaynak), after=lambda _: client.loop.call_soon_threadsafe(bitti.set))
             await bitti.wait()
         except Exception as e:
-            print(f"Seslendirme hatası: {e}")
+            print(f"Seslendirme hatası: {e!r}")
+
+
+def okumayi_bitir(guild_id: int):
+    # Bot kanaldan çıkınca okuma kanalını unut ve sırada bekleyen mesajları at (tekrar gelince eskileri okumasın)
+    okuma_kanali.pop(guild_id, None)
+    kuyruk = kuyruklar.get(guild_id)
+    while kuyruk and not kuyruk.empty():
+        kuyruk.get_nowait()
 
 
 @client.event
 async def setup_hook():
     global http
-    http = aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0"})
-    asyncio.create_task(yedegi_sicak_tut())
+    http = aiohttp.ClientSession(
+        headers={"User-Agent": "Mozilla/5.0"},
+        connector=aiohttp.TCPConnector(keepalive_timeout=60),  # ElevenLabs bağlantısı yoklamalar arasında kapanmasın
+        timeout=aiohttp.ClientTimeout(sock_connect=10, sock_read=30),
+    )
+    asyncio.create_task(baglantilari_sicak_tut())
     await tree.sync()
 
 
@@ -387,6 +407,7 @@ async def on_ready():
 
 
 @tree.command(name="join", description="Bulunduğun ses kanalına gelir, bu kanaldaki mesajları okur")
+@app_commands.guild_only()
 async def gel(interaction: discord.Interaction):
     if not interaction.user.voice or not interaction.user.voice.channel:
         return await interaction.response.send_message("Önce bir ses kanalına gir.", ephemeral=True)
@@ -400,7 +421,8 @@ async def gel(interaction: discord.Interaction):
         if vc:
             await vc.move_to(kanal)
         else:
-            await kanal.connect(timeout=20, reconnect=False)
+            # self_deaf: bot kimseyi dinlemiyor, sesleri almasın (boşa trafik); reconnect: bağlantı koparsa geri bağlansın
+            await kanal.connect(timeout=20, reconnect=True, self_deaf=True)
     except Exception as e:
         print(f"Ses kanalına bağlanamadım: {e!r}")
         return await interaction.followup.send(f"Ses kanalına bağlanamadım: `{e!r}`")
@@ -410,21 +432,28 @@ async def gel(interaction: discord.Interaction):
 
 
 @tree.command(name="leave", description="Ses kanalından çıkar")
+@app_commands.guild_only()
 async def git(interaction: discord.Interaction):
     vc = interaction.guild.voice_client
     if not vc:
         return await interaction.response.send_message("Zaten bir ses kanalında değilim.", ephemeral=True)
+    okumayi_bitir(interaction.guild_id)
     await vc.disconnect()
-    okuma_kanali.pop(interaction.guild_id, None)
     await interaction.response.send_message("Görüşürüz 👋")
 
 
+def eleven_anahtari_yok(ses: str) -> bool:
+    return ses in ELEVEN_SESLER and not ELEVEN_KEY
+
+
 @tree.command(name="voice", description="Okuma sesini değiştirir")
-@app_commands.choices(ad=[app_commands.Choice(name=ad, value=ad) for ad in [*ELEVEN_SESLER, EMEL]])
+@app_commands.guild_only()
+@app_commands.choices(ad=[app_commands.Choice(name=ad, value=ad) for ad in SES_SECENEKLERI])
 async def ses(interaction: discord.Interaction, ad: app_commands.Choice[str]):
-    if ad.value in ELEVEN_SESLER and not ELEVEN_KEY:
+    if eleven_anahtari_yok(ad.value):
         return await interaction.response.send_message("ElevenLabs anahtarı tanımlı değil.", ephemeral=True)
     ses_secimi[interaction.guild_id] = ad.value
+    sunucu_ayarlarini_kaydet()
     await interaction.response.send_message(f"Ses değişti: **{ad.value}**")
 
 
@@ -432,9 +461,9 @@ SUNUCU_SESI = "Sunucunun sesi (kendi sesimi kaldır)"
 
 
 @tree.command(name="myvoice", description="Senin mesajların hangi sesle okunsun (sadece senin için)")
-@app_commands.choices(ad=[app_commands.Choice(name=ad, value=ad) for ad in [*ELEVEN_SESLER, EMEL, SUNUCU_SESI]])
+@app_commands.choices(ad=[app_commands.Choice(name=ad, value=ad) for ad in [*SES_SECENEKLERI, SUNUCU_SESI]])
 async def myvoice(interaction: discord.Interaction, ad: app_commands.Choice[str]):
-    if ad.value in ELEVEN_SESLER and not ELEVEN_KEY:
+    if eleven_anahtari_yok(ad.value):
         return await interaction.response.send_message("ElevenLabs anahtarı tanımlı değil.", ephemeral=True)
     if ad.value == SUNUCU_SESI:
         kisi_sesleri.pop(interaction.user.id, None)
@@ -442,25 +471,17 @@ async def myvoice(interaction: discord.Interaction, ad: app_commands.Choice[str]
     else:
         kisi_sesleri[interaction.user.id] = ad.value
         cevap = f"{interaction.user.display_name} artık **{ad.value}** sesiyle okunacak."
-    try:
-        KISI_SESLERI_DOSYASI.write_text(json.dumps(kisi_sesleri, ensure_ascii=False), "utf-8")
-    except OSError as e:
-        print(f"Kişi sesleri kaydedilemedi: {e!r}")
+    dosyaya_yaz("kisi_sesleri.json", kisi_sesleri)
     await interaction.response.send_message(cevap)
 
 
 @tree.command(name="mode", description="ElevenLabs okuma modunu değiştirir: duygulu ya da hızlı")
+@app_commands.guild_only()
 @app_commands.choices(ad=[app_commands.Choice(name=ad, value=ad) for ad in ELEVEN_MODLAR])
 async def mode(interaction: discord.Interaction, ad: app_commands.Choice[str]):
     mod_secimi[interaction.guild_id] = ad.value
+    sunucu_ayarlarini_kaydet()
     await interaction.response.send_message(f"Mod değişti: **{ad.value}**")
-
-
-def engellileri_kaydet():
-    try:
-        ENGELLILER_DOSYASI.write_text(json.dumps(sorted(engelliler)), "utf-8")
-    except OSError as e:
-        print(f"Engelliler kaydedilemedi: {e!r}")
 
 
 async def admin_mi(interaction: discord.Interaction) -> bool:
@@ -477,7 +498,7 @@ async def block(interaction: discord.Interaction, kisi: discord.User):
     if kisi.id == ADMIN_ID:
         return await interaction.response.send_message("Kendini engelleyemezsin.", ephemeral=True)
     engelliler.add(kisi.id)
-    engellileri_kaydet()
+    dosyaya_yaz("engelliler.json", sorted(engelliler))
     await interaction.response.send_message(f"{kisi.mention} artık botu kullanamaz.", ephemeral=True)
 
 
@@ -486,7 +507,7 @@ async def unblock(interaction: discord.Interaction, kisi: discord.User):
     if not await admin_mi(interaction):
         return
     engelliler.discard(kisi.id)
-    engellileri_kaydet()
+    dosyaya_yaz("engelliler.json", sorted(engelliler))
     await interaction.response.send_message(f"{kisi.mention} botu tekrar kullanabilir.", ephemeral=True)
 
 
@@ -499,6 +520,7 @@ async def blocklist(interaction: discord.Interaction):
 
 
 @tree.command(name="skip", description="Şu an okunan mesajı keser, sıradakine geçer")
+@app_commands.guild_only()
 async def skip(interaction: discord.Interaction):
     vc = interaction.guild.voice_client
     if not vc or not vc.is_playing():
@@ -509,27 +531,30 @@ async def skip(interaction: discord.Interaction):
 
 @client.event
 async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild or message.author.id in engelliler:
+    if message.author.bot or not message.guild or okuma_kanali.get(message.guild.id) != message.channel.id:
         return
     vc = message.guild.voice_client
-    if okuma_kanali.get(message.guild.id) == message.channel.id and vc:
-        # Sadece botla aynı ses kanalında olanların yazdıkları okunur
-        if not message.author.voice or message.author.voice.channel != vc.channel:
-            return
-        metin = message.clean_content
-        if message.attachments:  # resim, video, ses, belge...
-            metin = f"{metin} dosya geldi"
-        metin = SABIT_CUMLELER.get(message.author.id, metin)
-        seslendir(message.guild, metin, message.author.id)
+    # Sadece botla aynı ses kanalında olan ve engellenmemiş kişilerin yazdıkları okunur
+    if not vc or message.author.id in engelliler:
+        return
+    if not message.author.voice or message.author.voice.channel != vc.channel:
+        return
+    metin = message.clean_content
+    if message.attachments:  # resim, video, ses, belge...
+        metin = f"{metin} dosya geldi"
+    seslendir(message.guild, metin, message.author.id)
 
 
 @client.event
-async def on_voice_state_update(member, before, after):
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if member.id == client.user.id and after.channel is None:
+        okumayi_bitir(member.guild.id)  # bot kanaldan atıldıysa / bağlantısı tamamen koptuysa
+        return
     # Kanalda bottan başka kimse kalmadıysa çık
     vc = member.guild.voice_client
-    if vc and len([m for m in vc.channel.members if not m.bot]) == 0:
+    if vc and not any(not m.bot for m in vc.channel.members):
+        okumayi_bitir(member.guild.id)
         await vc.disconnect()
-        okuma_kanali.pop(member.guild.id, None)
 
 
 if not TOKEN:

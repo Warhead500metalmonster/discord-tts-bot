@@ -222,9 +222,14 @@ class ParcaKaynagi(miniaudio.StreamableSource):
         self.bitti = False
         self.geldi = False
         self.ilk_parca = asyncio.Event()
+        self.baslangic = time.monotonic()  # gecikme ölçümü için: mesajın geldiği an
+        self.hazir = 0.0  # ilk ses parçasının geldiği an
+        self.bilgi = ""  # hangi servis / ses okudu (konsola yazılır)
 
     def ekle(self, veri: bytes | None):
         if veri:
+            if not self.geldi:
+                self.hazir = time.monotonic()
             self.geldi = True
             self.ilk_parca.set()
         self.kuyruk.put(veri)
@@ -269,6 +274,12 @@ class AkisSesi(discord.AudioSource):
                 self.tampon = self.tampon.ljust(self.CERCEVE, b"\0")
                 break
             self.tampon += parca.tobytes()
+        if self.kaynak.baslangic:
+            # Sorun ararken bakmak için: ses kaç sn'de hazırlandı, önceki mesajlar yüzünden kaç sn sırada bekledi
+            k, simdi = self.kaynak, time.monotonic()
+            print(f"[okuma] {k.bilgi}: toplam {simdi - k.baslangic:.2f} sn "
+                  f"(ses hazırlama {k.hazir - k.baslangic:.2f} sn, sırada bekleme {simdi - k.hazir:.2f} sn)")
+            k.baslangic = 0
         cerceve = bytes(self.tampon[: self.CERCEVE])
         del self.tampon[: self.CERCEVE]
         return cerceve
@@ -331,6 +342,7 @@ async def ses_uret(metin: str, ses: str, model: str, kaynak: ParcaKaynagi):
     try:
         while denemeler:
             ad, deneme = denemeler.pop(0)
+            kaynak.bilgi = f"{ad} / {ses}" + (f" / {model}" if ad == "ElevenLabs" else "")
             try:
                 # İlk ses 10 sn içinde gelmezse sıradakine geç; geldiyse uzun metnin bitmesini bekle
                 gorev = asyncio.ensure_future(deneme)

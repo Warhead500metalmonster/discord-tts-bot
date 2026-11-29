@@ -36,6 +36,11 @@ ELEVEN_SESLER = {
     "Nygma": "8hS2NaV5RsaEqrmomWSw",  # kütüphane sesi: ücretli plan gerektirir
     "Şevki": "MoAl27wTQMGQ63UoHoKO",
     "Ciddi": "GHsmpPAsGBbipEab9fS1",
+    "Arno": "al7WlGzn8r8NOJV9rqzu",
+    "Berke": "oXiPTzRCyJiumJrw4RAc",
+    "Brada": "Svtl41MlPrwT5JFWBZOn",
+    "South State": "FcfFzebJBB5bI7bCM0iB",
+    "Siyahın Asaleti": "dgGcGltHTSqzDmUX2YlG",
 }
 EMEL = "Emel (Microsoft, bedava)"
 SES_SECENEKLERI = [*ELEVEN_SESLER, EMEL]

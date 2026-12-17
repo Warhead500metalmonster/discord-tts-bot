@@ -32,15 +32,16 @@ VARSAYILAN_MOD = next(iter(ELEVEN_MODLAR))
 ELEVEN_SESLER = {
     "Sarah (kadın)": "EXAVITQu4vr4xnSDxMaL",
     "George (erkek)": "JBFqnCBsd6RMkjVDRZzb",
-    "Anıl": "KxYUuDOuV6OvSseupTEh",
+    "Anıl": "aGCG4hb9Kr61yy3ZkmQO",  # ElevenLabs'taki adı "Gerçek Anıl"
+    "Emir": "XtzKIPuCOWbzDtIi2iqO",
     "Nygma": "8hS2NaV5RsaEqrmomWSw",  # kütüphane sesi: ücretli plan gerektirir
-    "Şevki": "MoAl27wTQMGQ63UoHoKO",
-    "Ciddi": "GHsmpPAsGBbipEab9fS1",
-    "Arno": "al7WlGzn8r8NOJV9rqzu",
-    "Berke": "oXiPTzRCyJiumJrw4RAc",
-    "Brada": "Svtl41MlPrwT5JFWBZOn",
-    "South State": "FcfFzebJBB5bI7bCM0iB",
-    "Siyahın Asaleti": "dgGcGltHTSqzDmUX2YlG",
+    "Şevki": "yBQP4sSLSIl0Yon00aoA",
+    "Ciddi": "5Arp6TMGD273D7fgwEdP",  # ElevenLabs'taki adı "ciddi gerçek"
+    "Arno": "lG2sy6359IlysuEEJPqo",
+    "Berke": "46l7KMHvOFHjdxYBMinA",
+    "Brada": "PHCxygoU5CtOLPBOgVOk",
+    "South State": "F0p2v94DDKXXVZIQYhQG",
+    "Siyahın Asaleti": "sGwmbMNeDfyAycZvDPrz",
 }
 EMEL = "Emel (Microsoft, bedava)"
 SES_SECENEKLERI = [*ELEVEN_SESLER, EMEL]
